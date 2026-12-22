@@ -44,8 +44,8 @@ jobs:
                   applicationId = "com.cf.firepower"
                   minSdk = 22
                   targetSdk = 34
-                  versionCode = 3
-                  versionName = "1.2"
+                  versionCode = 4
+                  versionName = "1.3"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -487,39 +487,58 @@ jobs:
 
           # ---- Home button: watches for one spare remote button ----
           # TV remote (CEC) presses never reach accessibility services on Fire OS, so this
-          # reads Android's own list of recent key presses instead. Read-only until it's pressed.
+          # reads the stick's history of messages from the TV. Read-only until it's pressed. Lines look like:
+          # [R] time=2026-12-22 21:59:31 message=<User Control Pressed> 08:44:0D
           HOME_SH=/data/local/tmp/firepower_home.sh
 
           is_code() { case "$1" in ""|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
-          # Age in ms of the newest press of key code $1. Empty if there isn't one.
-          key_age() {
-            dumpsys input 2>/dev/null | sed -n "s/.*KeyEvent(.*action=[0D][^,]*,.*keyCode=$1[^0-9].*repeatCount=0[^0-9].*age=\([0-9]*\).*/\1/p" | sort -n | head -1
+          # Android key code -> the code the TV sends for that button (HDMI-CEC)
+          cec_of() {
+            case "$1" in
+              183) echo 72 ;; 184) echo 73 ;; 185) echo 74 ;; 186) echo 71 ;;  # A B C D
+              86) echo 45 ;; 28) echo 2C ;;                                    # stop, clear
+              [7-9]) echo $((13 + $1)) ;; 1[0-6]) echo $((13 + $1)) ;;         # 0-9
+              166) echo 30 ;; 167) echo 31 ;; 229) echo 32 ;;                  # CH up, CH down, PRE-CH
+              165) echo 35 ;; 172) echo 53 ;;                                  # info, guide
+            esac
           }
 
-          # Uptime in tenths of a second (small enough for 32-bit shell maths)
-          uptime_ds() { read -r u _ < /proc/uptime; s=${u%.*}; f=${u#*.}; echo $((s * 10 + ${f%?})); }
+          # Newest press of TV code $1, as the whole line. Empty if there isn't one.
+          last_press() {
+            dumpsys hdmi_control 2>/dev/null | grep "\[R\].*<User Control Pressed> 0[0-9A-Fa-f]:44:$1" | tail -1
+          }
+
+          # HH:MM:SS -> seconds since midnight
+          day_secs() {
+            h=${1%%:*}; x=${1#*:}; m=${x%%:*}; c=${x#*:}
+            echo $(( ${h#0} * 3600 + ${m#0} * 60 + ${c#0} ))
+          }
 
           homekey_seen() {
             is_code "$1" || { echo "Refused: bad key code."; return 1; }
-            a=$(key_age "$1")
-            if [ -n "$a" ] && [ "${#a}" -lt 6 ]; then echo "seen=yes"; else echo "seen=no"; fi
+            cec=$(cec_of "$1")
+            line=
+            [ -n "$cec" ] && line=$(last_press "$cec")
+            if [ -z "$line" ]; then echo "seen=no"; return; fi
+            at=$(echo "$line" | sed 's/.*time=[^ ]* \([0-9:]*\).*/\1/')
+            age=$(( ($(day_secs "$(date +%H:%M:%S)") - $(day_secs "$at") + 86400) % 86400 ))
+            if [ "$age" -lt 20 ]; then echo "seen=yes"; else echo "seen=no"; fi
           }
 
           homekey_watch() {
-            code="$1"; target="$2"
-            last=$(uptime_ds)
+            cec=$(cec_of "$1"); target="$2"
+            [ -n "$cec" ] || exit 1
+            last=$(last_press "$cec")
             while :; do
-              a=$(key_age "$code")
-              if [ -n "$a" ] && [ "${#a}" -lt 6 ]; then
-                t=$(( $(uptime_ds) - a / 100 ))
-                # The same press shows up in several checks, so only act on a newer one
-                if [ "$t" -gt $((last + 5)) ]; then
-                  last=$t
-                  if [ "$target" = "home" ]; then input keyevent 3
-                  else am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$target" >/dev/null 2>&1 || input keyevent 3
-                  fi
+              now=$(last_press "$cec")
+              if [ -n "$now" ] && [ "$now" != "$last" ]; then
+                if [ "$target" = "home" ]; then input keyevent 3
+                else am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$target" >/dev/null 2>&1 || input keyevent 3
                 fi
+                # Holding the button sends it repeatedly, so let that settle first
+                sleep 1.5
+                last=$(last_press "$cec")
               fi
               sleep 0.5
             done
@@ -543,7 +562,7 @@ jobs:
           }
 
           homekey_start() {
-            is_code "$1" || { echo "Refused: bad key code."; return 1; }
+            is_code "$1" && [ -n "$(cec_of "$1")" ] || { echo "Refused: bad key code."; return 1; }
             case "$2" in home) ;; */*) case "$2" in *[!A-Za-z0-9._/\$]*) echo "Refused: bad app name."; return 1 ;; esac ;; *) echo "Refused: bad app name."; return 1 ;; esac
             homekey_kill
             cp "$0" "$HOME_SH"
@@ -559,10 +578,9 @@ jobs:
 
           # Read-only: how this stick reports key presses, if the test finds nothing usable
           homekey_diag() {
-            echo "Recent keys:"
-            dumpsys input 2>/dev/null | grep 'KeyEvent(' | tail -5 | sed 's/^ *//'
+            date '+Now: %H:%M:%S'
             echo "From the TV:"
-            dumpsys hdmi_control 2>/dev/null | grep -iE 'user.control.pressed' | tail -5 | sed 's/^ *//'
+            dumpsys hdmi_control 2>/dev/null | grep -iE 'user.control.pressed' | tail -8 | sed 's/^ *//'
             echo "Log:"
             logcat -d -t 600 2>/dev/null | grep -iE 'cec|keycode|keypolicy' | tail -8 | cut -c1-160
           }
