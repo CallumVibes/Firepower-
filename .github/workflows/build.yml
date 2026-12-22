@@ -44,8 +44,8 @@ jobs:
                   applicationId = "com.cf.firepower"
                   minSdk = 22
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "1.1"
+                  versionCode = 3
+                  versionName = "1.2"
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -73,6 +73,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
               <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
               <uses-feature android:name="android.software.leanback" android:required="false" />
               <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
@@ -96,18 +97,14 @@ jobs:
                       android:name=".ButtonTestActivity"
                       android:exported="false"
                       android:screenOrientation="landscape" />
-                  <service
-                      android:name=".ButtonService"
-                      android:exported="true"
-                      android:label="FirePower Home button"
-                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                  <receiver
+                      android:name=".BootReceiver"
+                      android:exported="true">
                       <intent-filter>
-                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
                       </intent-filter>
-                      <meta-data
-                          android:name="android.accessibilityservice"
-                          android:resource="@xml/button_service" />
-                  </service>
+                  </receiver>
               </application>
           </manifest>
           FP_EOF_1
@@ -261,6 +258,7 @@ jobs:
           }
 
           restore() {
+            homekey_kill
             if [ ! -f "$STATE" ]; then echo "Nothing to restore."; return; fi
             grep '^anim:' "$STATE" | while IFS= read -r line; do
               kv=${line#anim:}; k=${kv%%=*}; v=${kv#*=}
@@ -285,7 +283,6 @@ jobs:
                 pm enable "$p" >/dev/null 2>&1 && echo "  on: $(label_of "$p")"
               fi
             done
-            if grep -qx "a11y:on" "$STATE"; then homekey_off; fi
             rm -f "$STATE"
             echo "Restored only FirePower's changes. Restart the stick."
           }
@@ -488,48 +485,86 @@ jobs:
             echo "Storage free: $before -> $after"
           }
 
-          # ---- Home button: FirePower's own accessibility service only ----
-          A11Y_KEY=enabled_accessibility_services
-          A11Y_SVC=com.cf.firepower/com.cf.firepower.ButtonService
+          # ---- Home button: watches for one spare remote button ----
+          # TV remote (CEC) presses never reach accessibility services on Fire OS, so this
+          # reads Android's own list of recent key presses instead. Read-only until it's pressed.
+          HOME_SH=/data/local/tmp/firepower_home.sh
 
-          # Every enabled accessibility service except FirePower's
-          a11y_others() {
-            v=$(settings get secure $A11Y_KEY)
-            [ "$v" = "null" ] && v=
-            echo "$v" | tr ':' '\n' | grep . | grep -v '^com\.cf\.firepower/' | tr '\n' ':' | sed 's/:$//'
-          }
-          a11y_ours() { settings get secure $A11Y_KEY | tr ':' '\n' | grep -q '^com\.cf\.firepower/'; }
-          a11y_set() {
-            if [ -n "$1" ]; then settings put secure $A11Y_KEY "$1"
-            else settings delete secure $A11Y_KEY >/dev/null; fi
+          is_code() { case "$1" in ""|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
+
+          # Age in ms of the newest press of key code $1. Empty if there isn't one.
+          key_age() {
+            dumpsys input 2>/dev/null | sed -n "s/.*KeyEvent(.*action=[0D][^,]*,.*keyCode=$1[^0-9].*repeatCount=0[^0-9].*age=\([0-9]*\).*/\1/p" | sort -n | head -1
           }
 
-          homekey_on() {
-            others=$(a11y_others)
-            # Off then on, so a service left over from an older install starts afresh
-            if a11y_ours; then a11y_set "$others"; sleep 1; fi
-            a11y_set "${others:+$others:}$A11Y_SVC"
-            settings put secure accessibility_enabled 1
-            if a11y_ours; then
-              grep -qx "a11y:on" "$STATE" 2>/dev/null || echo "a11y:on" >> "$STATE"
-              echo "homekey=on"
-            else
-              echo "Blocked by Fire OS: couldn't turn on the button service."
-              return 1
-            fi
+          # Uptime in tenths of a second (small enough for 32-bit shell maths)
+          uptime_ds() { read -r u _ < /proc/uptime; s=${u%.*}; f=${u#*.}; echo $((s * 10 + ${f%?})); }
+
+          homekey_seen() {
+            is_code "$1" || { echo "Refused: bad key code."; return 1; }
+            a=$(key_age "$1")
+            if [ -n "$a" ] && [ "${#a}" -lt 6 ]; then echo "seen=yes"; else echo "seen=no"; fi
           }
 
-          homekey_off() {
-            others=$(a11y_others)
-            if a11y_ours; then
-              a11y_set "$others"
-              [ -z "$others" ] && settings put secure accessibility_enabled 0
-            fi
-            if [ -f "$STATE" ]; then
-              grep -vx "a11y:on" "$STATE" > "$STATE.tmp"; mv "$STATE.tmp" "$STATE"
-              [ -s "$STATE" ] || rm -f "$STATE"
-            fi
-            echo "Home button service is off."
+          homekey_watch() {
+            code="$1"; target="$2"
+            last=$(uptime_ds)
+            while :; do
+              a=$(key_age "$code")
+              if [ -n "$a" ] && [ "${#a}" -lt 6 ]; then
+                t=$(( $(uptime_ds) - a / 100 ))
+                # The same press shows up in several checks, so only act on a newer one
+                if [ "$t" -gt $((last + 5)) ]; then
+                  last=$t
+                  if [ "$target" = "home" ]; then input keyevent 3
+                  else am start -a android.intent.action.MAIN -c android.intent.category.HOME -n "$target" >/dev/null 2>&1 || input keyevent 3
+                  fi
+                fi
+              fi
+              sleep 0.5
+            done
+          }
+
+          homekey_running() { pgrep -f 'firepower_home.sh homekey_watch' >/dev/null 2>&1; }
+
+          homekey_kill() {
+            pkill -f 'firepower_home.sh homekey_watch' 2>/dev/null
+            # Version 1.1 used an accessibility service. Remove only that entry if it's still there.
+            v=$(settings get secure enabled_accessibility_services)
+            case "$v" in *com.cf.firepower/*)
+              rest=$(echo "$v" | tr ':' '\n' | grep . | grep -v '^com\.cf\.firepower/' | tr '\n' ':' | sed 's/:$//')
+              if [ -n "$rest" ]; then settings put secure enabled_accessibility_services "$rest"
+              else
+                settings delete secure enabled_accessibility_services >/dev/null
+                settings put secure accessibility_enabled 0
+              fi
+              if [ -f "$STATE" ]; then grep -vx "a11y:on" "$STATE" > "$STATE.tmp"; mv "$STATE.tmp" "$STATE"; [ -s "$STATE" ] || rm -f "$STATE"; fi ;;
+            esac
+          }
+
+          homekey_start() {
+            is_code "$1" || { echo "Refused: bad key code."; return 1; }
+            case "$2" in home) ;; */*) case "$2" in *[!A-Za-z0-9._/\$]*) echo "Refused: bad app name."; return 1 ;; esac ;; *) echo "Refused: bad app name."; return 1 ;; esac
+            homekey_kill
+            cp "$0" "$HOME_SH"
+            setsid nohup sh "$HOME_SH" homekey_watch "$1" "$2" >/dev/null 2>&1 < /dev/null &
+            sleep 1
+            if homekey_running; then echo "homekey=running"; else echo "The button watcher didn't start."; return 1; fi
+          }
+
+          homekey_stop() {
+            homekey_kill
+            echo "Home button is off."
+          }
+
+          # Read-only: how this stick reports key presses, if the test finds nothing usable
+          homekey_diag() {
+            echo "Recent keys:"
+            dumpsys input 2>/dev/null | grep 'KeyEvent(' | tail -5 | sed 's/^ *//'
+            echo "From the TV:"
+            dumpsys hdmi_control 2>/dev/null | grep -iE 'user.control.pressed' | tail -5 | sed 's/^ *//'
+            echo "Log:"
+            logcat -d -t 600 2>/dev/null | grep -iE 'cec|keycode|keypolicy' | tail -8 | cut -c1-160
           }
 
           case "${1:-status}" in
@@ -551,8 +586,11 @@ jobs:
             junkclean) shift; junkclean "$@" ;;
             startdiag) startdiag "$2" ;;
             stopdiag) stopdiag ;;
-            homekey_on) homekey_on ;;
-            homekey_off) homekey_off ;;
+            homekey_seen) homekey_seen "$2" ;;
+            homekey_watch) homekey_watch "$2" "$3" ;;
+            homekey_start) homekey_start "$2" "$3" ;;
+            homekey_stop) homekey_stop ;;
+            homekey_diag) homekey_diag ;;
             *) echo "Usage: sh firepower.sh [status|quick|clutter|declutter PKG|undeclutter PKG|restore|net|hogs|diagnose N|startdiag N|stopdiag|summary]" ;;
           esac
           FP_EOF_2
@@ -579,9 +617,6 @@ jobs:
           import android.widget.ScrollView
           import android.widget.TextView
           import android.widget.Toast
-          import dadb.AdbKeyPair
-          import dadb.Dadb
-          import java.io.File
           import java.util.concurrent.Executors
           import java.util.concurrent.TimeUnit
           import java.util.concurrent.TimeoutException
@@ -607,7 +642,7 @@ jobs:
               private val dark = Color.parseColor("#1A1206")
               private val green = Color.parseColor("#8FD18F")
 
-              private val remote = "/data/local/tmp/firepower.sh"
+              private val remote = Adb.SCRIPT
               private val diagFile = "/sdcard/firepower_diag.csv"
 
               private val help = """
@@ -797,28 +832,7 @@ jobs:
 
               // ---------- ADB ----------
 
-              private fun keyPair(): AdbKeyPair {
-                  val priv = File(filesDir, "adbkey")
-                  val pub = File(filesDir, "adbkey.pub")
-                  if (!priv.exists() || !pub.exists()) AdbKeyPair.generate(priv, pub)
-                  return AdbKeyPair.read(priv, pub)
-              }
-
-              private fun adb(cmd: String): String {
-                  val local = File(cacheDir, "firepower.sh")
-                  assets.open("firepower.sh").use { input ->
-                      local.outputStream().use { output -> input.copyTo(output) }
-                  }
-                  Dadb.create("127.0.0.1", 5555, keyPair()).use { d ->
-                      val onStick = d.shell("md5sum $remote 2>/dev/null").output.trim().substringBefore(" ")
-                      if (onStick != md5(local)) d.push(local, remote, 493, System.currentTimeMillis())
-                      return d.shell(cmd).allOutput.trim()
-                  }
-              }
-
-              private fun md5(f: File): String =
-                  java.security.MessageDigest.getInstance("MD5").digest(f.readBytes())
-                      .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+              private fun adb(cmd: String): String = Adb.run(this, cmd)
 
               private fun exec(title: String, cmd: String, quiet: Boolean = false, after: ((String) -> Unit)? = null) {
                   if (busy) {
@@ -948,7 +962,7 @@ jobs:
 
               private fun confirmRestore() = confirm(
                   "Restore",
-                  "Turns back on every app FirePower turned off and puts your animation speeds back, and turns off the Home button service. Apps you disabled yourself, and your update block, are left alone."
+                  "Turns back on every app FirePower turned off and puts your animation speeds back, and turns off the Home button. Apps you disabled yourself, and your update block, are left alone."
               ) {
                   exec("Restore", "sh $remote restore") {
                       HomeKey.clear(this)
@@ -1135,31 +1149,40 @@ jobs:
                       confirm(
                           "Home button",
                           "Tests which buttons on your TV remote reach the stick, then lets you use a spare one as Home.\n\n" +
-                              "This turns on FirePower's accessibility service, which only watches for button presses. " +
-                              "Any other accessibility services you use are left on. Turn off or Restore undoes it."
+                              "Once chosen, a small script checks for that button twice a second, using ADB. " +
+                              "Turn off or Restore stops it."
                       ) { testButtons() }
                       return
                   }
-                  val items = arrayOf("Choose a different button", "Change where it goes", "Turn off")
-                  val state = if (ButtonService.running) "" else " (service not running, choose the button again)"
-                  AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                      .setTitle(HomeKey.nameOf(key.code, key.scan) + " → " + targetName(key.target) + state)
-                      .setItems(items) { _, which ->
-                          when (which) {
-                              0 -> testButtons()
-                              1 -> homeTargetMenu()
-                              else -> exec("Home button off", "sh $remote homekey_off") { HomeKey.clear(this) }
+                  // Starting is harmless if it's already running, and fixes it if it isn't.
+                  startHomeKey(key) { running ->
+                      val state = if (running) " (on)" else " (not running)"
+                      AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                          .setTitle(HomeKey.nameOf(key.code) + " → " + targetName(key.target) + state)
+                          .setItems(arrayOf("Choose a different button", "Change where it goes", "Turn off")) { _, which ->
+                              when (which) {
+                                  0 -> testButtons()
+                                  1 -> homeTargetMenu()
+                                  else -> exec("Home button off", "sh $remote homekey_stop") { HomeKey.clear(this) }
+                              }
                           }
-                      }
-                      .setNegativeButton("Close", null)
-                      .show()
+                          .setNegativeButton("Close", null)
+                          .show()
+                  }
               }
 
+              private fun startHomeKey(key: HomeKey, after: (Boolean) -> Unit) {
+                  exec("Home button", key.startCommand(), quiet = true) { out ->
+                      val running = out.contains("homekey=running")
+                      if (!running) log("\n> Home button\n" + out)
+                      after(running)
+                  }
+              }
+
+              // The watcher is stopped during the test so the old button doesn't jump Home.
               private fun testButtons() {
-                  exec("Home button", "sh $remote homekey_on") { out ->
-                      if (out.lines().any { it.trim() == "homekey=on" }) {
-                          startActivityForResult(Intent(this, ButtonTestActivity::class.java), testRequest)
-                      }
+                  exec("Home button test", "sh $remote homekey_stop", quiet = true) {
+                      startActivityForResult(Intent(this, ButtonTestActivity::class.java), testRequest)
                   }
               }
 
@@ -1167,8 +1190,12 @@ jobs:
                   super.onActivityResult(requestCode, resultCode, data)
                   if (requestCode != testRequest) return
                   log("\n> Button test\n" + (data?.getStringExtra("summary") ?: "Closed."))
-                  if (resultCode == RESULT_OK) homeTargetMenu()
-                  else if (HomeKey.load(this) == null) exec("Home button off", "sh $remote homekey_off")
+                  val key = HomeKey.load(this)
+                  when {
+                      resultCode == RESULT_OK -> homeTargetMenu()
+                      key != null -> startHomeKey(key) { }
+                      data?.getStringExtra("works") == "no" -> exec("Details for fixing this", "sh $remote homekey_diag")
+                  }
               }
 
               private fun launchers(): List<Pair<String, String>> =
@@ -1186,13 +1213,20 @@ jobs:
                   val targets = listOf(Pair(HomeKey.SYSTEM_HOME, "Same as the normal Home button")) +
                       launchers().map { Pair(it.first, "Open " + it.second) }
                   AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                      .setTitle("Where should " + HomeKey.nameOf(key.code, key.scan) + " go?")
+                      .setTitle("Where should " + HomeKey.nameOf(key.code) + " go?")
                       .setItems(targets.map { it.second }.toTypedArray()) { _, which ->
-                          HomeKey.save(this, key.copy(target = targets[which].first))
-                          log(HomeKey.nameOf(key.code, key.scan) + " now goes to " + targetName(targets[which].first) + ". Try it in any app.")
+                          saveTarget(key.copy(target = targets[which].first))
                       }
-                      .setNegativeButton("Close", null)
+                      // Backing out keeps whatever target it already had.
+                      .setOnCancelListener { saveTarget(key) }
                       .show()
+              }
+
+              private fun saveTarget(key: HomeKey) {
+                  HomeKey.save(this, key)
+                  startHomeKey(key) { running ->
+                      if (running) log(HomeKey.nameOf(key.code) + " now goes to " + targetName(key.target) + ". Try it in any app.")
+                  }
               }
 
               private fun analyse(csv: String): String {
@@ -1294,10 +1328,9 @@ jobs:
           import android.view.KeyEvent
 
           /** The spare remote button that acts as Home, and where it goes. */
-          data class HomeKey(val code: Int, val scan: Int, val target: String) {
+          data class HomeKey(val code: Int, val target: String) {
 
-              fun matches(e: KeyEvent): Boolean =
-                  e.keyCode == code && (code != KeyEvent.KEYCODE_UNKNOWN || e.scanCode == scan)
+              fun startCommand(): String = "sh ${Adb.SCRIPT} homekey_start $code '$target'"
 
               companion object {
                   /** Target meaning "do exactly what a real Home button does". */
@@ -1315,15 +1348,14 @@ jobs:
                       KeyEvent.KEYCODE_MEDIA_REWIND, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
                   )
 
-                  fun canUse(code: Int, scan: Int): Boolean =
-                      code !in reserved && (code != KeyEvent.KEYCODE_UNKNOWN || scan != 0)
+                  fun canUse(code: Int): Boolean = code !in reserved && code != KeyEvent.KEYCODE_UNKNOWN
 
-                  fun nameOf(code: Int, scan: Int): String = when (code) {
+                  fun nameOf(code: Int): String = when (code) {
                       KeyEvent.KEYCODE_PROG_RED -> "A (red)"
                       KeyEvent.KEYCODE_PROG_GREEN -> "B (green)"
                       KeyEvent.KEYCODE_PROG_YELLOW -> "C (yellow)"
                       KeyEvent.KEYCODE_PROG_BLUE -> "D (blue)"
-                      KeyEvent.KEYCODE_UNKNOWN -> "Unnamed button (scan $scan)"
+                      KeyEvent.KEYCODE_UNKNOWN -> "Unnamed button"
                       else -> KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_")
                   }
 
@@ -1332,11 +1364,11 @@ jobs:
                   fun load(c: Context): HomeKey? {
                       val p = prefs(c)
                       if (!p.contains("code")) return null
-                      return HomeKey(p.getInt("code", 0), p.getInt("scan", 0), p.getString("target", null) ?: SYSTEM_HOME)
+                      return HomeKey(p.getInt("code", 0), p.getString("target", null) ?: SYSTEM_HOME)
                   }
 
                   fun save(c: Context, k: HomeKey) {
-                      prefs(c).edit().putInt("code", k.code).putInt("scan", k.scan).putString("target", k.target).apply()
+                      prefs(c).edit().putInt("code", k.code).putString("target", k.target).apply()
                   }
 
                   fun clear(c: Context) {
@@ -1345,73 +1377,83 @@ jobs:
               }
           }
           FP_EOF_9
-          mkdir -p "$(dirname "app/src/main/java/com/cf/firepower/ButtonService.kt")"
-          cat > 'app/src/main/java/com/cf/firepower/ButtonService.kt' << 'FP_EOF_10'
+          mkdir -p "$(dirname "app/src/main/java/com/cf/firepower/Adb.kt")"
+          cat > 'app/src/main/java/com/cf/firepower/Adb.kt' << 'FP_EOF_10'
           package com.cf.firepower
 
-          import android.accessibilityservice.AccessibilityService
-          import android.content.ComponentName
-          import android.content.Intent
-          import android.view.KeyEvent
-          import android.view.accessibility.AccessibilityEvent
+          import android.content.Context
+          import dadb.AdbKeyPair
+          import dadb.Dadb
+          import java.io.File
+          import java.security.MessageDigest
 
-          /** Watches for one chosen remote button and goes Home. Reads no screen content. */
-          class ButtonService : AccessibilityService() {
+          /** Runs shell commands on this stick over its own ADB, keeping firepower.sh up to date there. */
+          object Adb {
+              const val SCRIPT = "/data/local/tmp/firepower.sh"
 
-              override fun onServiceConnected() {
-                  super.onServiceConnected()
-                  running = true
+              @Synchronized
+              private fun keyPair(c: Context): AdbKeyPair {
+                  val priv = File(c.filesDir, "adbkey")
+                  val pub = File(c.filesDir, "adbkey.pub")
+                  if (!priv.exists() || !pub.exists()) AdbKeyPair.generate(priv, pub)
+                  return AdbKeyPair.read(priv, pub)
               }
 
-              override fun onDestroy() {
-                  running = false
-                  super.onDestroy()
-              }
-
-              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
-
-              override fun onInterrupt() {}
-
-              override fun onKeyEvent(event: KeyEvent): Boolean {
-                  val t = tester
-                  if (t != null) {
-                      t(event)
-                      return false
+              @Synchronized
+              private fun localScript(c: Context): File {
+                  val local = File(c.cacheDir, "firepower.sh")
+                  c.assets.open("firepower.sh").use { input ->
+                      local.outputStream().use { output -> input.copyTo(output) }
                   }
-                  val key = HomeKey.load(this) ?: return false
-                  if (!key.matches(event)) return false
-                  if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) goHome(key.target)
-                  return true
+                  return local
               }
 
-              private fun goHome(target: String) {
-                  val launcher = if (target == HomeKey.SYSTEM_HOME) null else ComponentName.unflattenFromString(target)
-                  if (launcher != null) {
-                      try {
-                          startActivity(
-                              Intent(Intent.ACTION_MAIN)
-                                  .addCategory(Intent.CATEGORY_HOME)
-                                  .setComponent(launcher)
-                                  .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                          )
-                          return
-                      } catch (e: Exception) {
-                          // That launcher has gone, so use the normal Home action instead.
-                      }
+              fun run(c: Context, cmd: String): String {
+                  val local = localScript(c)
+                  Dadb.create("127.0.0.1", 5555, keyPair(c)).use { d ->
+                      val onStick = d.shell("md5sum $SCRIPT 2>/dev/null").output.trim().substringBefore(" ")
+                      if (onStick != md5(local)) d.push(local, SCRIPT, 493, System.currentTimeMillis())
+                      return d.shell(cmd).allOutput.trim()
                   }
-                  performGlobalAction(GLOBAL_ACTION_HOME)
               }
 
-              companion object {
-                  @Volatile var running = false
-
-                  /** Set while the button test screen is open. Buttons are reported, not acted on. */
-                  @Volatile var tester: ((KeyEvent) -> Unit)? = null
-              }
+              private fun md5(f: File): String =
+                  MessageDigest.getInstance("MD5").digest(f.readBytes())
+                      .joinToString("") { "%02x".format(it.toInt() and 0xff) }
           }
           FP_EOF_10
+          mkdir -p "$(dirname "app/src/main/java/com/cf/firepower/BootReceiver.kt")"
+          cat > 'app/src/main/java/com/cf/firepower/BootReceiver.kt' << 'FP_EOF_11'
+          package com.cf.firepower
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          /** Starts the Home button watcher again after a restart or an app update. */
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
+                      intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+                  val app = context.applicationContext
+                  val key = HomeKey.load(app) ?: return
+                  val pending = goAsync()
+                  Thread {
+                      // ADB can take a little while to come up after a restart.
+                      for (attempt in 1..8) {
+                          try {
+                              if (Adb.run(app, key.startCommand()).contains("homekey=running")) break
+                          } catch (e: Throwable) {
+                          }
+                          Thread.sleep(5000)
+                      }
+                      pending.finish()
+                  }.start()
+              }
+          }
+          FP_EOF_11
           mkdir -p "$(dirname "app/src/main/java/com/cf/firepower/ButtonTestActivity.kt")"
-          cat > 'app/src/main/java/com/cf/firepower/ButtonTestActivity.kt' << 'FP_EOF_11'
+          cat > 'app/src/main/java/com/cf/firepower/ButtonTestActivity.kt' << 'FP_EOF_12'
           package com.cf.firepower
 
           import android.app.Activity
@@ -1424,27 +1466,30 @@ jobs:
           import android.view.KeyEvent
           import android.widget.LinearLayout
           import android.widget.TextView
+          import java.util.concurrent.Executors
 
           /**
-           * Shows each button press and whether it reaches ButtonService (works in every app)
-           * or only the app on screen (can't be used as Home).
+           * Shows each button press, then asks the same check the background watcher uses
+           * whether it saw that press too. Only buttons that pass can be used as Home.
            */
           class ButtonTestActivity : Activity() {
 
-              private class Row(val name: String, val detail: String, val everywhere: Boolean, val usable: Boolean) {
-                  fun verdict(): String = when {
-                      !usable -> "needed for normal use"
-                      everywhere -> "CAN BE HOME"
-                      else -> "only reaches the open app, can't be Home"
-                  }
+              private enum class State(val text: String) {
+                  CHECKING("checking…"),
+                  YES("CAN BE HOME"),
+                  NO("not visible in the background"),
+                  ERROR("couldn't check, press it again"),
+                  RESERVED("needed for normal use")
               }
 
+              private class Row(val name: String, val detail: String, val state: State)
+
+              private val io = Executors.newSingleThreadExecutor()
               private val ui = Handler(Looper.getMainLooper())
-              private val rows = LinkedHashMap<String, Row>()
-              private var pick: Pair<Int, Int>? = null
-              private var seenByService: String? = null
+              private val rows = LinkedHashMap<Int, Row>()
+              private var pick: Int? = null
+              private var last: Int? = null
               private var downHere = 0
-              private var waited = 0
 
               private lateinit var status: TextView
               private lateinit var list: TextView
@@ -1460,45 +1505,19 @@ jobs:
                   root.addView(text("Press spare buttons on the Samsung remote", 24f, "#EFECE4").apply {
                       typeface = Typeface.DEFAULT_BOLD
                   })
-                  root.addView(text("Try A, B, C, D, GUIDE, INFO, STOP and CH up/down. RETURN leaves this screen.", 15f, "#A09C92"))
+                  root.addView(text("One at a time: A, B, C, D, GUIDE, INFO, STOP, CH up/down. RETURN leaves this screen.", 15f, "#A09C92"))
                   status = text("", 18f, "#F2A33A").apply { setPadding(0, pad / 2, 0, pad / 2) }
                   root.addView(status)
                   list = text("", 16f, "#EFECE4").apply { typeface = Typeface.MONOSPACE }
                   root.addView(list)
                   setContentView(root)
+                  show()
               }
 
-              override fun onResume() {
-                  super.onResume()
-                  waited = 0
-                  ButtonService.tester = { e -> onServiceKey(e) }
-                  waitForService()
-              }
-
-              override fun onPause() {
-                  ButtonService.tester = null
+              override fun onDestroy() {
+                  io.shutdownNow()
                   ui.removeCallbacksAndMessages(null)
-                  super.onPause()
-              }
-
-              private fun waitForService() {
-                  if (ButtonService.running) {
-                      show()
-                      return
-                  }
-                  waited++
-                  status.text = if (waited < 20) "Starting…"
-                  else "The button service didn't start. Press RETURN and try again."
-                  ui.postDelayed({ waitForService() }, 500)
-              }
-
-              private fun id(e: KeyEvent) = "${e.keyCode}/${if (e.keyCode == KeyEvent.KEYCODE_UNKNOWN) e.scanCode else 0}"
-
-              // The service sees a press before the screen does, if it sees it at all.
-              private fun onServiceKey(e: KeyEvent) {
-                  if (e.action != KeyEvent.ACTION_DOWN || e.repeatCount > 0) return
-                  seenByService = id(e)
-                  record(e, true)
+                  super.onDestroy()
               }
 
               override fun dispatchKeyEvent(e: KeyEvent): Boolean {
@@ -1508,17 +1527,14 @@ jobs:
                       code == KeyEvent.KEYCODE_NUMPAD_ENTER
                   if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) {
                       downHere = code
-                      if (!back && !ok && ButtonService.running) {
-                          if (seenByService != id(e)) record(e, false)
-                          seenByService = null
-                      }
+                      if (!back && !ok) pressed(e)
                   } else if (e.action == KeyEvent.ACTION_UP && downHere == code) {
                       downHere = 0
                       val p = pick
                       if (back) finishWith(RESULT_CANCELED)
                       else if (ok && p != null) {
                           val target = HomeKey.load(this)?.target ?: HomeKey.SYSTEM_HOME
-                          HomeKey.save(this, HomeKey(p.first, p.second, target))
+                          HomeKey.save(this, HomeKey(p, target))
                           finishWith(RESULT_OK)
                       }
                   }
@@ -1527,34 +1543,53 @@ jobs:
                       code == KeyEvent.KEYCODE_VOLUME_MUTE) super.dispatchKeyEvent(e) else true
               }
 
-              private fun record(e: KeyEvent, everywhere: Boolean) {
+              private fun pressed(e: KeyEvent) {
                   val code = e.keyCode
-                  val usable = HomeKey.canUse(code, e.scanCode)
-                  val key = id(e)
-                  rows.remove(key)
-                  rows[key] = Row(
-                      HomeKey.nameOf(code, e.scanCode),
-                      "code $code, from ${e.device?.name ?: "unknown"}",
-                      everywhere, usable
-                  )
-                  if (usable) pick = if (everywhere) Pair(code, e.scanCode) else null
+                  val detail = "code $code, from ${e.device?.name ?: "unknown"}"
+                  last = code
+                  pick = null
+                  if (!HomeKey.canUse(code)) {
+                      put(code, detail, State.RESERVED)
+                      return
+                  }
+                  put(code, detail, State.CHECKING)
+                  val app = applicationContext
+                  io.execute {
+                      val state = try {
+                          val out = Adb.run(app, "sh ${Adb.SCRIPT} homekey_seen $code")
+                          if (out.contains("seen=yes")) State.YES else if (out.contains("seen=no")) State.NO else State.ERROR
+                      } catch (t: Throwable) {
+                          State.ERROR
+                      }
+                      ui.post {
+                          if (state == State.YES && last == code) pick = code
+                          put(code, detail, state)
+                      }
+                  }
+              }
+
+              private fun put(code: Int, detail: String, state: State) {
+                  rows.remove(code)
+                  rows[code] = Row(HomeKey.nameOf(code), detail, state)
                   show()
               }
 
               private fun show() {
                   val p = pick
                   status.text = when {
-                      p != null -> "Press OK to use ${HomeKey.nameOf(p.first, p.second)} as Home, or try another button."
-                      rows.isEmpty() -> "Ready. Press a button."
-                      else -> "The last button can't be Home. Try another."
+                      p != null -> "Press OK to use ${HomeKey.nameOf(p)} as Home, or try another button."
+                      rows.isEmpty() -> "Ready. Press a button. If nothing appears, that button isn't reaching the stick."
+                      rows.values.last().state == State.CHECKING -> "Checking…"
+                      else -> "That button can't be Home. Try another."
                   }
-                  list.text = rows.values.reversed().take(9).joinToString("\n") { "${it.name}: ${it.verdict()}  (${it.detail})" }
+                  list.text = rows.values.reversed().take(9).joinToString("\n") { "${it.name}: ${it.state.text}  (${it.detail})" }
               }
 
               private fun finishWith(result: Int) {
                   val summary = if (rows.isEmpty()) "No spare buttons reached the stick."
-                  else rows.values.joinToString("\n") { "${it.name}: ${it.verdict()} (${it.detail})" }
-                  setResult(result, Intent().putExtra("summary", summary))
+                  else rows.values.joinToString("\n") { "${it.name}: ${it.state.text} (${it.detail})" }
+                  setResult(result, Intent().putExtra("summary", summary)
+                      .putExtra("works", if (rows.values.any { it.state == State.YES }) "yes" else "no"))
                   finish()
               }
 
@@ -1564,24 +1599,7 @@ jobs:
                   setTextColor(Color.parseColor(color))
               }
           }
-          FP_EOF_11
-          mkdir -p "$(dirname "app/src/main/res/xml/button_service.xml")"
-          cat > 'app/src/main/res/xml/button_service.xml' << 'FP_EOF_12'
-          <?xml version="1.0" encoding="utf-8"?>
-          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-              android:accessibilityFeedbackType="feedbackGeneric"
-              android:accessibilityFlags="flagRequestFilterKeyEvents"
-              android:canRequestFilterKeyEvents="true"
-              android:canRetrieveWindowContent="false"
-              android:description="@string/button_service_description" />
           FP_EOF_12
-          mkdir -p "$(dirname "app/src/main/res/values/strings.xml")"
-          cat > 'app/src/main/res/values/strings.xml' << 'FP_EOF_13'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <string name="button_service_description">Lets one spare remote button go Home. It only watches for button presses and never reads the screen.</string>
-          </resources>
-          FP_EOF_13
 
       - name: Build APK
         working-directory: firepower
